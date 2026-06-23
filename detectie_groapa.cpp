@@ -3,6 +3,8 @@
 #include <sstream>
 #include <string>
 #include <cmath>
+#include <algorithm>
+#include <iomanip> // Adăugat pentru setprecision
 
 using namespace std;
 
@@ -83,28 +85,80 @@ int detectie_groapa(float acc_z) {
     return 0;
 }
 
+// Functie ajutatoare pentru a extrage timpul de pornire absolut din time.csv
+double get_start_time(const string& filename) {
+    ifstream file(filename);
+    if (!file.is_open()) return 0.0;
+    string line;
+    bool first_line = true;
+    while (getline(file, line)) {
+        if (line.empty()) continue;
+        if (first_line) {
+            first_line = false;
+            continue;
+        }
+        stringstream ss(line);
+        string event_type, exp_time, sys_time;
+        if (!getline(ss, event_type, ',')) continue;
+        if (!getline(ss, exp_time, ',')) continue;
+        if (!getline(ss, sys_time, ',')) continue;
+        
+        // Curatam ghilimelele reziduale din formatul CSV
+        if (!event_type.empty() && event_type.front() == '"') event_type.erase(0, 1);
+        if (!event_type.empty() && event_type.back() == '"') event_type.pop_back();
+        if (!sys_time.empty() && sys_time.front() == '"') sys_time.erase(0, 1);
+        if (!sys_time.empty() && sys_time.back() == '"') sys_time.pop_back();
+        
+        if (event_type == "START") {
+            try {
+                return stod(sys_time);
+            } catch (...) {
+                return 0.0;
+            }
+        }
+    }
+    return 0.0;
+}
+
 // ---------------------------------------------------------
 // TESTBENCH / MEDIUL DE SIMULARE SOFTWARE
 // ---------------------------------------------------------
 int main() {
-    ifstream file("Raw Data.csv");
+    // Citim offset-ul initial din time.csv
+    double start_time = get_start_time("time.csv");
+
+    ifstream file("Accelerometer.csv");
     string line;
 
     if (!file.is_open()) {
-        cerr << "Eroare: Nu am putut deschide Raw Data.csv!" << endl;
+        cerr << "Eroare: Nu am putut deschide Accelerometer.csv!" << endl;
         return 1;
     }
 
     cout << "--- Incepere Simulare Signature Matching (HLS) ---" << endl;
+    if (start_time > 0.0) {
+        cout << "[+] S-a gasit time.csv. Offset-ul de timp Unix este: " << fixed << setprecision(3) << start_time << endl;
+    }
+    
     int numar_esantion = 0;
     int detectii_totale = 0;
     bool first_line = true;
+
+    // Determinam rata reala de esantionare din primele doua randuri valide,
+    // la fel ca in visualize_groapa.py, ca sa nu presupunem un /20 fix
+    // (valabil doar daca inputul e mereu ~400Hz).
+    const double TARGET_HZ = 20.0;
+    int decim_step = 1;
+    bool rate_computed = false;
+    bool have_prev_timp = false;
+    double prev_timp_raw = 0.0;
 
     while (getline(file, line)) {
         if (line.empty()) continue;
         stringstream ss(line);
         string item;
-        float timp, ax, ay, az, abs_acc;
+        double timp; // Schimbat in double pentru a suporta timestamp-uri lungi fara pierdere de precizie
+        float ax, ay, az;
 
         if (first_line) {
             first_line = false;
@@ -112,22 +166,41 @@ int main() {
         }
 
         try {
-            getline(ss, item, ','); timp = stof(item);
+            getline(ss, item, ','); timp = stod(item) + start_time;
             getline(ss, item, ','); ax = stof(item);
             getline(ss, item, ','); ay = stof(item);
             getline(ss, item, ','); az = stof(item);
-            getline(ss, item, ','); abs_acc = stof(item);
         } catch (...) { continue; }
 
         numar_esantion++;
-        if (numar_esantion % 20 != 0) continue; 
+
+        if (!rate_computed) {
+            if (!have_prev_timp) {
+                prev_timp_raw = timp;
+                have_prev_timp = true;
+            } else {
+                double dt = timp - prev_timp_raw;
+                if (dt > 0.0) {
+                    double hz = 1.0 / dt;
+                    if (hz > TARGET_HZ * 1.5) {
+                        decim_step = max(1, static_cast<int>(round(hz / TARGET_HZ)));
+                    }
+                    cout << "[!] Info: Rata de esantionare detectata: " << fixed << setprecision(1)
+                         << hz << "Hz -> decimare la pas " << decim_step << " (~"
+                         << (hz / decim_step) << "Hz)" << endl;
+                }
+                rate_computed = true;
+            }
+        }
+
+        if (numar_esantion % decim_step != 0) continue;
         
         int rezultat = detectie_groapa(az);
         
         if (rezultat != 0) {
             detectii_totale++;
             string tip = (rezultat > 0) ? "SPEEDBUMP" : "POTHOLE";
-            cout << "[!] " << tip << " detectat (Esantion: " << numar_esantion << " | Timp: " << timp << "s)" << endl;
+            cout << "[!] " << tip << " detectat (Esantion: " << numar_esantion << " | Timp: " << fixed << setprecision(3) << timp << "s)" << endl;
         }
     }
 

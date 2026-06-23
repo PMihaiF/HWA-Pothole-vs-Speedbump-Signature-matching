@@ -4,6 +4,7 @@ import math
 import os
 import sys
 import time
+import datetime
 
 try:
     import numpy as np
@@ -17,7 +18,8 @@ except ImportError:
     print("matplotlib, numpy, and pillow are required. Install them with: python3 -m pip install matplotlib numpy pillow")
     sys.exit(1)
 
-CSV_FILE = "Raw Data.csv"
+CSV_FILE = "Accelerometer.csv"
+LOCATION_FILE = "Location.csv"
 WINDOW_SIZE = 16          
 COOLDOWN_SAMPLES = 30     
 PRAG_ACTIVARE = 4.0
@@ -25,11 +27,12 @@ FERESTRA_ANALIZA = 6
 CAR_IMAGE = "car.png"
 
 # --- Parametri pentru profilul de viteza derivat din date ---
-STATIONARY_WINDOW_S = 1.5   # fereastra (secunde) pe care se calculeaza variatia acc.
-STATIONARY_THRESHOLD = 0.4  # sub aceasta deviatie standard (m/s^2) consideram masina stationara
-VELOCITY_DECAY = 0.999      # usoara "scurgere" spre 0 pentru a evita deriva integrarii
-MAX_SPEED_MS = 30.0         # plafon de siguranta (~108 km/h)
-SPEED_THRESHOLD_MS = 0.15   # sub aceasta valoare consideram masina oprita
+STATIONARY_WINDOW_S = 1.5   
+STATIONARY_THRESHOLD = 0.4  
+VELOCITY_DECAY = 0.999      
+MAX_SPEED_MS = 30.0
+GPS_SANITY_MAX_SPEED_MS = 75.0         
+SPEED_THRESHOLD_MS = 0.15   
 
 def read_sensor_data(csv_path):
     times = []
@@ -68,6 +71,41 @@ def read_sensor_data(csv_path):
                 print(f"[!] Info: Date reduse automat la ~{int(hz/step)}Hz pentru fluiditate.")
 
     return times, acc_x, acc_y, acc_z
+
+def read_location_data(csv_path):
+    """Citeste Location.csv (export Phyphox) si extrage timpul + viteza GPS reala (m/s).
+    Esantioanele fara fix GPS valid (Velocity = NaN) sunt ignorate.
+    Returneaza (None, None) daca fisierul nu exista sau nu contine nicio viteza valida."""
+    if not os.path.exists(csv_path):
+        return None, None
+
+    times = []
+    velocities = []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # header
+        for row in reader:
+            if not row or len(row) < 5:
+                continue
+            try:
+                t = float(row[0])
+                v = float(row[4])  # "Velocity (m/s)"
+            except ValueError:
+                continue
+            if math.isnan(v):
+                continue
+            times.append(t)
+            velocities.append(v)
+
+    if len(times) < 2:
+        return None, None
+
+    # Sortam temporal pentru siguranta (Phyphox le scrie deja in ordine, dar nu garantam)
+    order = sorted(range(len(times)), key=lambda i: times[i])
+    times = [times[i] for i in order]
+    velocities = [velocities[i] for i in order]
+    return times, velocities
+
 
 def detect_anomalies(acc_z, window_size):
     window = [0.0] * window_size
@@ -138,6 +176,26 @@ def compute_moving_average(acc_z, window_size):
         moving_average.append(sum(window) / len(window))
     return moving_average
 
+def compute_velocity_profile_gps(times, loc_times, loc_velocities):
+    """Construieste profilul de viteza/distanta direct din viteza GPS reala (Location.csv),
+    interpolata pe grila de timp a accelerometrului. Distanta este integrata trapezoidal."""
+    times_np = np.asarray(times, dtype=float)
+    loc_t = np.asarray(loc_times, dtype=float)
+    loc_v = np.asarray(loc_velocities, dtype=float)
+    n = len(times_np)
+
+    velocities = np.interp(times_np, loc_t, loc_v, left=loc_v[0], right=loc_v[-1])
+    velocities = np.clip(velocities, 0.0, GPS_SANITY_MAX_SPEED_MS)
+    velocities[velocities < SPEED_THRESHOLD_MS] = 0.0
+
+    distances = np.zeros(n)
+    for i in range(1, n):
+        dt = times_np[i] - times_np[i - 1]
+        distances[i] = distances[i - 1] + 0.5 * (velocities[i] + velocities[i - 1]) * dt
+
+    return velocities, distances
+
+
 def compute_velocity_profile(times, acc_x, acc_y):
     times_np = np.asarray(times, dtype=float)
     ax_np = np.asarray(acc_x, dtype=float)
@@ -145,11 +203,6 @@ def compute_velocity_profile(times, acc_x, acc_y):
     n = len(times_np)
 
     dt_med = np.median(np.diff(times_np)) if n > 1 else 0.05
-
-    # --- 1. Detectam intervalele in care masina sta efectiv pe loc ---
-    # Cand masina nu se misca, accelerometrul vede doar zgomot/vibratii mici
-    # pe axele orizontale (x si y). O deviatie standard mica pe o fereastra
-    # de ~1.5s pe ambele axe inseamna "stationar" conform datelor.
     win = max(1, int(round(STATIONARY_WINDOW_S / dt_med)))
 
     def rolling_std(arr, w):
@@ -163,9 +216,6 @@ def compute_velocity_profile(times, acc_x, acc_y):
     std_ay = rolling_std(ay_np, win)
     is_stationary = (std_ax < STATIONARY_THRESHOLD) & (std_ay < STATIONARY_THRESHOLD)
 
-    # --- 2. Eliminam componenta gravitationala / inclinarea telefonului ---
-    # Cat timp masina e stationara, acc_y reflecta doar componenta gravitatiei
-    # proiectata pe axa longitudinala (in functie de cum e tinut/montat telefonul).
     if is_stationary.any():
         gravity_bias = ay_np[is_stationary].mean()
     else:
@@ -173,10 +223,6 @@ def compute_velocity_profile(times, acc_x, acc_y):
 
     net_acc = ay_np - gravity_bias
 
-    # --- 3. Integrare cu ZUPT (Zero-Velocity Update) ---
-    # Cand datele arata ca masina sta pe loc, viteza este fortata la 0.
-    # In rest, integram acceleratia neta, cu o usoara scurgere spre 0
-    # (nu spre o "viteza de croaziera" artificiala) pentru a limita deriva.
     velocities = np.zeros(n)
     distances = np.zeros(n)
 
@@ -196,20 +242,70 @@ def compute_velocity_profile(times, acc_x, acc_y):
 
     return velocities, distances
 
-def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), gridspec_kw={"height_ratios": [3, 1.6]})
+def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y, csv_path=None, loc_times=None, loc_velocities=None):
+    fig, (ax1, ax2) = plt.subplots(2, 1, gridspec_kw={"height_ratios": [3, 1.6]})
+
+    # Force the window into Full Screen / Maximized mode automatically
+    try:
+        mng = plt.get_current_fig_manager()
+        if hasattr(mng, 'full_screen_toggle'):
+            mng.full_screen_toggle()  # Standard fullscreen borderless
+        elif hasattr(mng, 'window') and hasattr(mng.window, 'state'):
+            mng.window.state('zoomed')  # Windows Tkinter fallback
+        elif hasattr(mng, 'window') and hasattr(mng.window, 'showMaximized'):
+            mng.window.showMaximized()  # Qt fallback
+    except Exception:
+        pass
 
     times_np = np.array(times)
     acc_z_np = np.array(acc_z)
     ma_np = np.array(moving_average)
     dev_np = acc_z_np - ma_np 
 
-    velocities_np, distances_np = compute_velocity_profile(times, acc_x, acc_y)
+    # --- Sincronizare Ceas Inteligentă bazată pe time.csv ---
+    is_unix_timestamp = times[0] > 946684800  
+    base_datetime = None
 
+    if not is_unix_timestamp:
+        # Pasul 1: Încearcă să citească direct din time.csv-ul exportat de Phyphox
+        dir_name = os.path.dirname(csv_path) if csv_path else ""
+        time_csv_path = os.path.join(dir_name, "time.csv")
+        if os.path.exists(time_csv_path):
+            try:
+                with open(time_csv_path, newline="", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)  # treci de header
+                    for row in reader:
+                        if row and row[0] == "START":
+                            # Extrage epoch timestamp exact (ex: 1781988770.633)
+                            base_datetime = datetime.datetime.fromtimestamp(float(row[2]))
+                            break
+            except Exception:
+                pass
+
+        # Pasul 2: Fallback la data modificării fișierului dacă time.csv lipsește
+        if base_datetime is None and csv_path and os.path.exists(csv_path):
+            try:
+                file_mtime = os.path.getmtime(csv_path)
+                total_duration = times[-1] - times[0]
+                base_datetime = datetime.datetime.fromtimestamp(file_mtime - total_duration)
+            except Exception:
+                pass
+
+        # Pasul 3: Ultimul fallback de siguranță dacă totul e indisponibil (Ora 12)
+        if base_datetime is None:
+            base_datetime = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+
+    if loc_times is not None and loc_velocities is not None:
+        print("[+] Info: Viteza reala (GPS, din Location.csv) este folosita pentru afisare.")
+        velocities_np, distances_np = compute_velocity_profile_gps(times, loc_times, loc_velocities)
+    else:
+        print("[!] Info: Nu exista viteza GPS valida in Location.csv, se estimeaza viteza din accelerometru.")
+        velocities_np, distances_np = compute_velocity_profile(times, acc_x, acc_y)
     orig_ylim = (min(acc_z) - 0.75, max(acc_z) + 0.75)
 
     ax1.plot(times, acc_z, label="Acc Z", color="#1f77b4", linewidth=1.2)
-    ax1.plot(times, moving_average, label=f"Mean({WINDOW_SIZE})", color="#ff7f0e", linestyle="--", linewidth=1.4)
+    ax1.plot(times, moving_average, label="Mean", color="#ff7f0e", linestyle="--", linewidth=1.4)
     ax1.set_ylim(orig_ylim)
     ax1.set_title("Simulator Dinamic Sincronizat (Viteză Reală)", y=1.05)
     ax1.set_ylabel("Accelerație Z (m/s^2)") 
@@ -257,7 +353,6 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
 
     speedbump_width = 0.65   
     pothole_width = 0.4     
-
     events_list = []
 
     for i, anom in enumerate(anomalies):
@@ -293,7 +388,7 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
     num_speedbumps = anomalies.count(1)
     total_events = num_potholes + num_speedbumps
 
-    status_text = fig.text(0.08, 0.14, "Timp: 0.0s   Viteză: 0.0 km/h   Eveniment: Normal", fontsize=12, weight="bold")
+    status_text = fig.text(0.08, 0.14, "Ora: --:--:--   Timp Scurs: 0.0s   Viteză: 0.0 km/h   Eveniment: Normal", fontsize=12, weight="bold")
     stats_string = f"Total evenimente detectate: {total_events}  |  Gropi: {num_potholes}  |  Limitatoare: {num_speedbumps}"
     stats_text = fig.text(0.08, 0.09, stats_string, fontsize=11, color="#444444", weight="bold")
     
@@ -306,7 +401,7 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
         "playback_time": times[0], "last_tick": None, "running": False, "panning": False,
         "mouse_start_x": 0.0, "playback_time_start": times[0], 
         "graph_view_width": 5.0,  
-        "road_view_meters": 25.0, # Lățimea ferestrei drumului în metri (menține zoom constant vizual)
+        "road_view_meters": 25.0, 
         "rewind_pressed": False, "ff_pressed": False, "press_start_time": 0.0, "was_held": False
     }
 
@@ -339,8 +434,6 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
         else:
             s = np.interp(t, times_np, distances_np)
         
-        # Sincronizare perfectă 1:1 bazată pe spațiu
-        # Limitele axei 1 depind de TIMP, dar limitele axei 2 depind strict de METRI (s) parcurși real
         ax1.set_xlim(t - g_vw * 0.30, t + g_vw * 0.70)
         ax2.set_xlim(s - r_vm * 0.30, s + r_vm * 0.70)
 
@@ -390,7 +483,14 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
         if active_event == 1: status = "Speedbump ↑"; event_color = "#fff3cd"; event_edge = "#ff9800"
         elif active_event == -1: status = "Pothole ↓"; event_color = "#ffcdd2"; event_edge = "#f44336"
 
-        status_text.set_text(f"Timp: {t:.1f}s   Viteză: {v*3.6:.1f} km/h   Eveniment: {status}")
+        elapsed_seconds = t - times[0]
+        if is_unix_timestamp:
+            clock_str = time.strftime('%H:%M:%S', time.localtime(t))
+        else:
+            current_clock = base_datetime + datetime.timedelta(seconds=elapsed_seconds)
+            clock_str = current_clock.strftime('%H:%M:%S')
+
+        status_text.set_text(f"Ora: {clock_str}   Timp Scurs: {elapsed_seconds:.1f}s   Viteză: {v*3.6:.1f} km/h   Eveniment: {status}")
         event_text.set_bbox({"facecolor": event_color, "alpha": 0.9, "edgecolor": event_edge, "linewidth": 2})
         event_text.set_text(f"Detecție: {status}" if active_event != 0 else "Detecție: normal")
         fig.canvas.draw_idle()
@@ -401,11 +501,9 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
         factor = (1.0 / base_scale) if event.button == 'up' else base_scale
 
         if event.inaxes == ax1:
-            # Zoom doar pe graficul de accelerație (axa timpului), nu afectează drumul/masina
             state["graph_view_width"] *= factor
             state["graph_view_width"] = max(1.5, min(state["graph_view_width"], times[-1] - times[0]))
         elif event.inaxes == ax2:
-            # Zoom doar pe vizualizarea drumului/masinii, nu afectează graficul
             state["road_view_meters"] *= factor
             state["road_view_meters"] = max(5.0, min(state["road_view_meters"], 150.0))
 
@@ -425,7 +523,6 @@ def animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y):
     def on_mouse_move(event):
         if state["panning"]:
             if event.x is None: return
-            # Ne dăm seama pe ce axă se află utilizatorul ca să convertim corect deplasarea pixelilor în timp
             active_ax = ax1 if event.inaxes == ax1 else ax2
             dx_time = ((event.x - state["mouse_start_x"]) / active_ax.get_window_extent().width) * state["graph_view_width"]
             state["playback_time"] = state["playback_time_start"] - dx_time
@@ -502,11 +599,14 @@ def main():
     try: times, acc_x, acc_y, acc_z = read_sensor_data(csv_path)
     except FileNotFoundError as e: print(e); sys.exit(1)
 
+    location_path = os.path.join(os.path.dirname(csv_path), LOCATION_FILE)
+    loc_times, loc_velocities = read_location_data(location_path)
+
     anomalies = detect_anomalies(acc_z, WINDOW_SIZE)
     moving_average = compute_moving_average(acc_z, WINDOW_SIZE)
     
     print("--- Pornire Interfață Media Player (FSM Signature Matching) ---")
-    animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y)
+    animate_data(times, acc_z, moving_average, anomalies, acc_x, acc_y, csv_path, loc_times, loc_velocities)
 
 if __name__ == "__main__":
     main()
